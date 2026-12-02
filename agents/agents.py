@@ -199,7 +199,19 @@ class FoundingAgent:
             kw = dict(model=self.model, messages=messages, max_tokens=MAX_TOKENS, temperature=TEMPERATURE)
             if "gpt-oss" in self.model:  # modèle à raisonnement : raisonnement limité, place pour le texte
                     kw.update(max_tokens=1200, extra_body={"reasoning_effort": "low"})
+                                kw = dict(model=self.model, messages=messages, max_tokens=MAX_TOKENS, temperature=TEMPERATURE)
+                if "gpt-oss" in self.model:  # modèle à raisonnement
+                    kw.update(max_tokens=2500, extra_body={"reasoning_effort": "low"})
                 resp = client.chat.completions.create(**kw)
+                ch = resp.choices[0]
+                txt = (ch.message.content or "").strip()
+                if not txt:
+                    self.log.warning("Contenu vide : finish_reason=%s, tokens=%s", ch.finish_reason,
+                                     getattr(resp.usage, "completion_tokens", "?"))
+                    if attempt < len(RETRY_DELAYS):
+                        time.sleep(RETRY_DELAYS[attempt])
+                        continue
+                return txt
                 return resp.choices[0].message.content
             except (openai.AuthenticationError, openai.PermissionDeniedError):
                 self.log.error("Clé %s refusée pour %s (401/403)", self.provider, self.env)
