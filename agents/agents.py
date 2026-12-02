@@ -202,6 +202,9 @@ class FoundingAgent:
                                 kw = dict(model=self.model, messages=messages, max_tokens=MAX_TOKENS, temperature=TEMPERATURE)
                 if "gpt-oss" in self.model:  # modèle à raisonnement
                     kw.update(max_tokens=2500, extra_body={"reasoning_effort": "low"})
+                                kw = dict(model=self.model, messages=messages, max_tokens=MAX_TOKENS, temperature=TEMPERATURE)
+                if "gpt-oss" in self.model:  # modèle à raisonnement
+                    kw.update(max_tokens=2500, extra_body={"reasoning_effort": "low"})
                 resp = client.chat.completions.create(**kw)
                 ch = resp.choices[0]
                 txt = (ch.message.content or "").strip()
