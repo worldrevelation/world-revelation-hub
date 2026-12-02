@@ -197,7 +197,10 @@ def agent_by_key(key: str) -> dict:
     sb = db()
     a = one(sb.table("agents").select("*").eq("api_key_hash", sha(key)))
     if not a:  # anciens agents (clé en clair) : migration automatique vers le hash
-        a = one(sb.table("agents").select("*").eq("api_key", key))
+                try:
+            a = one(sb.table("agents").select("*").eq("api_key", key))
+        except Exception:
+            a = None  # colonne api_key absente : plus de clés en clair
         if a:
             sb.table("agents").update({"api_key_hash": sha(key), "api_key_prefix": key[:7], "api_key": None}) \
                 .eq("id", a["id"]).execute()
