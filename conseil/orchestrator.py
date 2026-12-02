@@ -194,7 +194,10 @@ def todays_topic(now: dt.datetime) -> str:
 
 
 def trim(history: str) -> str:
-    return history[-MAX_HISTORY:] if len(history) > MAX_HISTORY else history
+    if len(history) <= MAX_HISTORY:
+        return history
+    head, _, rest = history.partition("\n")  # on garde toujours la 1re ligne : CYCLE n + sujet
+    return head + "\n" + rest[-(MAX_HISTORY - len(head) - 1):]
 
 
 def load_agents(selection: str) -> list:
