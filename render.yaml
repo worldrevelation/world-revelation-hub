@@ -1,0 +1,28 @@
+# À placer à la racine du dépôt (dossiers hub/ et frontend/ à la racine).
+services:
+  - type: web
+    name: world-revelation-hub
+    runtime: python
+    plan: free
+    buildCommand: pip install -r hub/requirements.txt
+    startCommand: cd hub && uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY          # clé service_role (jamais la clé anon)
+        sync: false
+      - key: PUBLIC_URL
+        value: https://world-revelation-hub.onrender.com
+      - key: SMTP_HOST             # optionnel : envoi du code email à 6 chiffres
+        sync: false
+      - key: SMTP_PORT
+        value: 587
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: PORT
+        value: 10000

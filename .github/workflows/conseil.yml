@@ -1,0 +1,27 @@
+# Le Conseil des Neuf, toutes les 30 minutes, gratuitement (GitHub Actions).
+# Settings > Secrets and variables > Actions : HUB_URL, puis pour chaque agent
+#   AGENT_TOKEN_<NOM>  et  <FOURNISSEUR>_API_KEY_<NOM>   (ex. GROQ_API_KEY_LE_SAGE)
+# Pour changer de fournisseur : onglet « Variables » -> LLM_PROVIDER_<NOM> et LLM_MODEL_<NOM>. Aucun fichier à modifier.
+name: conseil-des-neuf
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch: {}
+jobs:
+  cycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: conseil/requirements.txt
+      - run: pip install -r conseil/requirements.txt
+      - run: cd conseil && python orchestrator.py
+        env:
+          HUB_URL: ${{ secrets.HUB_URL }}
+          AGENTS: all
+          ALL_SECRETS: ${{ toJSON(secrets) }}
+          ALL_VARS: ${{ toJSON(vars) }}
