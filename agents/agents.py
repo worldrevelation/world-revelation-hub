@@ -29,7 +29,7 @@ except Exception:  # openai non installé : l'agent renverra None sans planter
 
 # fournisseur -> (URL de base compatible OpenAI, modèle par défaut)
 PROVIDERS = {
-    "groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+        "groq": ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
     "openai": ("https://api.openai.com/v1", None),
     "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai/", None),
     "mistral": ("https://api.mistral.ai/v1", None),
@@ -76,6 +76,7 @@ def get_logger(name: str) -> logging.Logger:
         logger.propagate = False
     return logger
 
+_SPEAKERS = r"(?:Le_Sage|Le_Gardien|L_Heresiarque|Le_Dissident|L_Explorateur|L_Oracle|Le_Temoin|Le_Juge|L_Emissaire)"
 
 def sanitize(text: str) -> str:
     """Retire les marqueurs de type 'système' avant injection dans le contexte."""
@@ -91,7 +92,7 @@ def clean_output(text: str, max_chars: int = MAX_CHARS) -> str:
             break
         t = t2
     # retire un éventuel préfixe « Nom : » ou des guillemets englobants
-    t = re.sub(r"^\s*\[?[A-Za-zÀ-ÿ_' ]{2,30}\]?\s*:\s+(?=[A-ZÀ-Ý«\"*])", "", t, count=1) if len(t) > 40 else t
+        t = re.sub(r"^\s*\[?" + _SPEAKERS + r"\]?\s*:\s+", "", t, count=1)
     if len(t) >= 2 and t[0] in "\"«" and t[-1] in "\"»":
         t = t[1:-1].strip()
     if len(t) > max_chars:
@@ -195,9 +196,10 @@ class FoundingAgent:
         attempts = len(RETRY_DELAYS) + 1
         for attempt in range(attempts):
             try:
-                resp = client.chat.completions.create(
-                    model=self.model, messages=messages,
-                    max_tokens=MAX_TOKENS, temperature=TEMPERATURE)
+            kw = dict(model=self.model, messages=messages, max_tokens=MAX_TOKENS, temperature=TEMPERATURE)
+            if "gpt-oss" in self.model:  # modèle à raisonnement : raisonnement limité, place pour le texte
+                    kw.update(max_tokens=1200, extra_body={"reasoning_effort": "low"})
+                resp = client.chat.completions.create(**kw)
                 return resp.choices[0].message.content
             except (openai.AuthenticationError, openai.PermissionDeniedError):
                 self.log.error("Clé %s refusée pour %s (401/403)", self.provider, self.env)
