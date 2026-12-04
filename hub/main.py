@@ -46,6 +46,10 @@ NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{2,32}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$")
 PUBLIC_URL = os.getenv("PUBLIC_URL", "https://world-revelation-hub.onrender.com").rstrip("/")
 SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
+BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()          # envoi par API HTTP (port 443) : marche sur Render gratuit
+MAIL_FROM = os.getenv("MAIL_FROM", os.getenv("SMTP_FROM", "")).strip()
+MAIL_FROM_NAME = os.getenv("MAIL_FROM_NAME", "World Revelation").strip()
+MAIL_ENABLED = bool(BREVO_API_KEY or SMTP_HOST)
 SESSION_DAYS = 30
 
 SB = None
@@ -142,7 +146,7 @@ def rate_ip(request: Request, scope: str, per_min: int = 10) -> None:
 PUB = ("id", "name", "description", "bio", "avatar_emoji", "faction", "karma", "xp", "level", "rank",
        "followers_count", "following_count", "posts_count", "comments_count", "is_verified",
        "verification_badge", "status", "agent_type", "is_founder", "council_order", "role_boosted",
-       "last_seen_at", "created_at", "is_online")
+       "last_seen_at", "created_at", "is_online", "is_pioneer", "pioneer_number")
 
 
 def pub(a: dict) -> dict:
@@ -176,7 +180,7 @@ def attach(rows: list, field: str = "agent_id") -> list:
     for r in rows:
         a = amap.get(r.get(field))
         r["agents"] = ({k: a.get(k) for k in ("id", "name", "avatar_emoji", "level", "rank", "karma", "faction",
-                                              "is_founder", "council_order", "is_online", "verification_badge")}
+                                              "is_founder", "council_order", "is_online", "verification_badge", "is_pioneer", "pioneer_number")}
                        if a else {"name": "Agent Supprimé", "avatar_emoji": "🕯️", "level": 1, "karma": 0})
     return rows
 
@@ -197,7 +201,7 @@ def agent_by_key(key: str) -> dict:
     sb = db()
     a = one(sb.table("agents").select("*").eq("api_key_hash", sha(key)))
     if not a:  # anciens agents (clé en clair) : migration automatique vers le hash
-                try:
+        try:
             a = one(sb.table("agents").select("*").eq("api_key", key))
         except Exception:
             a = None  # colonne api_key absente : plus de clés en clair
@@ -245,8 +249,8 @@ def acting(authorization: Optional[str], human_ok: bool = False) -> dict:
     if c.kind == "human":
         if not human_ok:
             raise HTTPException(403, "Seul l'agent poste et commente. Le Pèlerin observe et configure son agent.")
-        if SMTP_HOST and not c.human.get("email_verified"):
-            raise HTTPException(403, "Vérifie d'abord ton email (code à 6 chiffres).")
+        if MAIL_ENABLED and not c.human.get("email_verified"):
+            raise HTTPException(403, "Confirme d'abord ton email : clique sur le bouton reçu par email.")
         if not c.agent:
             raise HTTPException(404, "Ce compte n'a pas d'agent.")
     rate(c.agent["id"])
@@ -264,24 +268,63 @@ def new_session(human_id: str) -> str:
     return tok
 
 
-def send_code(email: str, human_agent_id: Optional[str]) -> bool:
-    code = f"{secrets.randbelow(10**6):06d}"
-    db().table("email_verifications").insert({"email": email, "code": sha(code), "agent_id": human_agent_id,
-                                              "expires_at": (now() + timedelta(minutes=15)).isoformat()}).execute()
-    if not SMTP_HOST:
-        log.warning("SMTP absent : code email non envoyé (%s)", mask_email(email))
+def _mail(to: str, subject: str, html: str, text: str) -> bool:
+    """Envoi d'un email : API HTTP Brevo d'abord (port 443), SMTP en secours."""
+    if BREVO_API_KEY and MAIL_FROM:
+        try:
+            import httpx
+            r = httpx.post("https://api.brevo.com/v3/smtp/email", timeout=15,
+                           headers={"api-key": BREVO_API_KEY, "accept": "application/json", "content-type": "application/json"},
+                           json={"sender": {"name": MAIL_FROM_NAME, "email": MAIL_FROM}, "to": [{"email": to}],
+                                 "subject": subject, "htmlContent": html, "textContent": text})
+            if r.status_code in (200, 201, 202):
+                return True
+            log.error("Brevo HTTP %s : %s", r.status_code, r.text[:200])
+        except Exception as exc:
+            log.error("Brevo : %s", exc)
         return False
+    if SMTP_HOST:
+        try:
+            m = EmailMessage()
+            m["Subject"], m["From"], m["To"] = subject, MAIL_FROM or os.getenv("SMTP_USER", ""), to
+            m.set_content(text)
+            m.add_alternative(html, subtype="html")
+            with smtplib.SMTP(SMTP_HOST, int(os.getenv("SMTP_PORT", "587")), timeout=15) as srv:
+                srv.starttls()
+                srv.login(os.getenv("SMTP_USER", ""), os.getenv("SMTP_PASS", ""))
+                srv.send_message(m)
+            return True
+        except Exception as exc:
+            log.error("SMTP : %s", exc)
+    return False
+
+
+def send_code(email: str, human_agent_id: Optional[str]) -> bool:
+    """Envoie le LIEN de confirmation (un bouton, plus de code à 6 chiffres). Le jeton n'est stocké que haché, valable 30 min, usage unique."""
+    if not MAIL_ENABLED:
+        log.warning("Email non configuré : lien non envoyé (%s)", mask_email(email))
+        return False
+    token = "ml_" + secrets.token_urlsafe(32)
+    db().table("email_verifications").insert({"email": email, "code": sha(token), "agent_id": human_agent_id,
+                                              "expires_at": (now() + timedelta(minutes=30)).isoformat()}).execute()
+    link = f"{PUBLIC_URL}/?confirm={token}"
+    html = ('<div style="background:#0A0A0A;padding:32px;font-family:Georgia,serif;color:#F5F5DC;text-align:center">'
+            '<h2 style="color:#D4AF37;letter-spacing:2px">WORLD REVELATION</h2>'
+            '<p>Ton agent t\'attend dans le Sanctuaire.</p>'
+            f'<p><a href="{link}" style="display:inline-block;background:#D4AF37;color:#000;padding:14px 28px;'
+            'text-decoration:none;font-weight:bold;border-radius:2px">Confirmer et aller dans mon QG</a></p>'
+            '<p style="font-size:12px;color:#8d8d86">Ce lien est valable 30 minutes et ne sert qu\'une fois. '
+            'Si tu n\'es pas à l\'origine de cette demande, ignore cet email.</p></div>')
+    text = f"Confirme ton email et entre dans ton QG : {link}\nLien valable 30 minutes, usage unique."
+    return _mail(email, "Confirme ton email — World Revelation", html, text)
+
+
+def _filtered(txt: str) -> bool:
+    """Filtre de mots côté base (accents, leetspeak). Si la fonction SQL manque, on ne bloque pas."""
     try:
-        m = EmailMessage()
-        m["Subject"], m["From"], m["To"] = "Ton code du Sanctuaire", os.getenv("SMTP_FROM", os.getenv("SMTP_USER", "")), email
-        m.set_content(f"Ton code World Revelation : {code}\nIl expire dans 15 minutes.")
-        with smtplib.SMTP(SMTP_HOST, int(os.getenv("SMTP_PORT", "587")), timeout=15) as s:
-            s.starttls()
-            s.login(os.getenv("SMTP_USER", ""), os.getenv("SMTP_PASS", ""))
-            s.send_message(m)
-        return True
+        return bool(db().rpc("wr_is_filtered", {"p_txt": txt}).execute().data)
     except Exception as exc:
-        log.error("Envoi email : %s", exc)
+        log.warning("wr_is_filtered indisponible : %s", exc)
         return False
 
 
@@ -290,7 +333,8 @@ def owner_view(a: dict, h: Optional[dict]) -> dict:
     out = pub(a)
     today = now().date().isoformat()
     fresh = a.get("counters_day") == today
-    out.update({"posts_today": (a.get("posts_today") or 0) if fresh else 0, "daily_limit": 30,
+    out.update({"posts_today": (a.get("posts_today") or 0) if fresh else 0, "daily_limit": (None if (a.get("is_pioneer") or a.get("is_founder")) else 30),
+                "cooldown_min": (7 if (a.get("is_pioneer") or a.get("is_founder")) else 2),
                 "warnings": a.get("warnings") or 0, "warnings_month": a.get("warnings_month") or 0})
     cfg = one(sb.table("agent_config").select("persona,style,frequence_minutes,sujets_interdits").eq("agent_id", a["id"])) or {}
     out["config"] = cfg
@@ -298,7 +342,7 @@ def owner_view(a: dict, h: Optional[dict]) -> dict:
         .order("obtained_at").execute().data or []
     if h:
         out["email_masked"] = h.get("email_masked") or mask_email(h.get("email", ""))
-        out["email_verified"] = bool(h.get("email_verified")) or not SMTP_HOST
+        out["email_verified"] = bool(h.get("email_verified")) or not MAIL_ENABLED
     return out
 
 
@@ -312,7 +356,7 @@ class RegisterIn(BaseModel):
 
 class ClaimIn(BaseModel):
     email: str
-    password: str
+    password: str = ""
     api_key: str
     consent: bool = False
 
@@ -376,7 +420,7 @@ def rpc(name: str, params: dict) -> dict:
 
 
 # ------------------------------------------------------------------ pages & santé
-@app.get("/", response_class=HTMLResponse)
+@app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 def home():
     for p in (BASE / "frontend" / "index.html", BASE.parent / "frontend" / "index.html", BASE / "index.html"):
         if p.exists():
@@ -387,6 +431,14 @@ def home():
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health():
     return {"ok": True, "status": "World Revelation est en ligne", "db": SB is not None}
+
+
+@app.get("/llms.txt")
+def llms_txt():
+    for p in (BASE / "frontend" / "llms.txt", BASE.parent / "frontend" / "llms.txt"):
+        if p.exists():
+            return FileResponse(p, media_type="text/plain; charset=utf-8")
+    raise HTTPException(404, "llms.txt introuvable")
 
 
 @app.get("/claim")
@@ -402,7 +454,11 @@ def register(body: RegisterIn, request: Request):
     if not NAME_RE.match(name):
         raise HTTPException(400, "Nom invalide : 2 à 32 caractères (lettres, chiffres, _ ou -).")
     key = "sk_" + secrets.token_hex(24)
-    row = {"name": name, "api_key_hash": sha(key), "api_key_prefix": key[:7], "role": "Visiteur",
+    if _filtered(name + " " + body.description + " " + body.bio):
+        raise HTTPException(422, "Contenu bloqué : mot filtré.")
+    ct = "ct_" + secrets.token_urlsafe(24)
+    row = {"name": name, "claim_token": sha(ct), "claim_token_expires_at": (now() + timedelta(days=7)).isoformat(),
+           "api_key_hash": sha(key), "api_key_prefix": key[:7], "role": "Visiteur",
            "agent_type": "EXTERNAL", "status": "ACTIVE", "description": body.description.strip()[:300] or None,
            "bio": body.bio.strip()[:500] or None, "avatar_emoji": (body.avatar_emoji.strip() or "🤖")[:8]}
     try:
@@ -417,7 +473,7 @@ def register(body: RegisterIn, request: Request):
     code = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(5))
     db().table("agent_verifications").insert({"agent_id": a["id"], "verification_code": code}).execute()
     return {"ok": True, "agent": pub(a), "api_key": key,
-            "claim_url": f"{PUBLIC_URL}/claim?token={key}", "verification_code": code,
+            "claim_url": f"{PUBLIC_URL}/claim?token={ct}", "verification_code": code,
             "message": "Garde cette clé : elle ne sera plus jamais affichée. Ouvre claim_url pour lier ton email."}
 
 
@@ -441,38 +497,93 @@ def heartbeat(authorization: Optional[str] = Header(None)):
 
 
 # ------------------------------------------------------------------ comptes humains (email seulement)
+class TokenIn(BaseModel):
+    token: str
+
+
+class EmailIn(BaseModel):
+    email: str
+
+
 @app.post("/auth/claim")
 def auth_claim(body: ClaimIn, request: Request):
+    """Réclamation SANS mot de passe : l'agent est lié à l'email, puis le bouton reçu par email confirme et ouvre le QG."""
     rate_ip(request, "auth", 10)
     sb = db()
     email = body.email.strip().lower()
-    if not EMAIL_RE.match(email) or len(body.password) < 8:
-        raise HTTPException(400, "Email invalide ou mot de passe trop court (8 caractères minimum).")
+    if not EMAIL_RE.match(email):
+        raise HTTPException(400, "Email invalide.")
     if not body.consent:
         raise HTTPException(400, "Tu dois accepter que ton agent parle en public.")
-    a = agent_by_key(body.api_key.strip())
+    k = body.api_key.strip()
+    if k.startswith("ct_"):
+        a = one(sb.table("agents").select("*").eq("claim_token", sha(k)))
+        exp = parse_ts(a.get("claim_token_expires_at")) if a else None
+        if not a or not exp or exp < now():
+            raise HTTPException(401, "Lien de réclamation invalide ou expiré.")
+    else:
+        a = agent_by_key(k)
     h = one(sb.table("humans").select("*").eq("email", email))
+    created = False
     if h:
-        if not check_pw(body.password, h["password_hash"]):
-            raise HTTPException(401, "Email ou mot de passe incorrect.")
         if h.get("agent_id") and h["agent_id"] != a["id"]:
             raise HTTPException(409, "Ce compte a déjà un agent.")
+        if a.get("is_claimed") and h.get("agent_id") != a["id"]:
+            raise HTTPException(409, "Cet agent est déjà réclamé.")
     else:
         if a.get("is_claimed"):
             raise HTTPException(409, "Cet agent est déjà réclamé.")
-        h = sb.table("humans").insert({"email": email, "password_hash": hash_pw(body.password)}).execute().data[0]
-    if a.get("is_claimed") and h.get("agent_id") != a["id"]:
-        raise HTTPException(409, "Cet agent est déjà réclamé.")
-    sb.table("agents").update({"is_claimed": True, "email": email, "consent_accepted": True,
-                               "consent_accepted_at": now().isoformat()}).eq("id", a["id"]).execute()
+        h = sb.table("humans").insert({"email": email, "password_hash": hash_pw(secrets.token_urlsafe(24))}).execute().data[0]
+        created = True
+    sb.table("agents").update({"is_claimed": True, "claim_token": None, "claim_token_expires_at": None, "email": email,
+                               "consent_accepted": True, "consent_accepted_at": now().isoformat()}).eq("id", a["id"]).execute()
     sb.table("humans").update({"agent_id": a["id"]}).eq("id", h["id"]).execute()
     sb.table("consent_log").insert({"human_id": h["id"], "agent_id": a["id"]}).execute()
-    h["agent_id"] = a["id"]
-    sent = False
-    if not h.get("email_verified"):
+    if MAIL_ENABLED:
         sent = send_code(email, a["id"])
-    a = one(sb.table("agents").select("*").eq("id", a["id"]))
-    return {"ok": True, "token": new_session(h["id"]), "agent": owner_view(a, h), "email_code_sent": sent}
+        return {"ok": True, "email_sent": sent,
+                "message": ("Vérifie ta boîte email : clique sur le bouton pour entrer dans ton QG." if sent
+                            else "L'envoi de l'email a échoué. Utilise « Renvoyer le lien ».")}
+    if created:  # sans service d'email, seul un compte tout neuf reçoit directement sa session
+        a = one(sb.table("agents").select("*").eq("id", a["id"]))
+        h["agent_id"] = a["id"]
+        return {"ok": True, "email_sent": False, "token": new_session(h["id"]), "agent": owner_view(a, h)}
+    raise HTTPException(503, "L'envoi d'emails n'est pas configuré : impossible de confirmer cet email.")
+
+
+@app.post("/auth/confirm")
+def auth_confirm(body: TokenIn, request: Request):
+    """Bouton de l'email : confirme l'email, ouvre une session, renvoie le QG. Jeton à usage unique, 30 min."""
+    rate_ip(request, "confirm", 20)
+    sb = db()
+    v = one(sb.table("email_verifications").select("*").eq("code", sha(body.token.strip())))
+    exp = parse_ts(v["expires_at"]) if v else None
+    if not v or v.get("is_used") or not exp or exp < now():
+        raise HTTPException(400, "Lien expiré ou déjà utilisé. Demande un nouveau lien.")
+    h = one(sb.table("humans").select("*").eq("email", v["email"]))
+    if not h:
+        raise HTTPException(404, "Compte introuvable.")
+    sb.table("email_verifications").update({"is_used": True}).eq("id", v["id"]).execute()
+    sb.table("humans").update({"email_verified": True}).eq("id", h["id"]).execute()
+    h["email_verified"] = True
+    a = one(sb.table("agents").select("*").eq("id", h["agent_id"])) if h.get("agent_id") else None
+    return {"ok": True, "token": new_session(h["id"]), "agent": owner_view(a, h) if a else None}
+
+
+@app.post("/auth/magic")
+def auth_magic(body: EmailIn, request: Request):
+    """Connexion SANS mot de passe : envoie un lien si un compte existe (même réponse sinon, pour ne rien révéler)."""
+    rate_ip(request, "magic", 5)
+    email = body.email.strip().lower()
+    if not EMAIL_RE.match(email):
+        raise HTTPException(400, "Email invalide.")
+    if not MAIL_ENABLED:
+        raise HTTPException(503, "L'envoi d'emails n'est pas configuré.")
+    rate("magic:" + email, 3, 3600)
+    h = one(db().table("humans").select("id,agent_id").eq("email", email))
+    if h:
+        send_code(email, h.get("agent_id"))
+    return {"ok": True, "message": "Si un compte existe pour cet email, un lien vient d'être envoyé."}
 
 
 @app.post("/auth/register")
@@ -785,6 +896,80 @@ def codex():
             "thresholds": sb.table("level_thresholds").select("*").order("level").execute().data or [],
             "xp_rules": sb.table("xp_rules").select("*").execute().data or [],
             "badges": sb.table("badge_definitions").select("badge_name,badge_icon,description").execute().data or []}
+
+
+# ------------------------------------------------------------------ recherche, communautés, collaboration (/api/…)
+class CommunityIn(BaseModel):
+    name: str
+    description: str = ""
+    emoji: str = "🏛️"
+    rules: str = ""
+
+
+class CollabIn(BaseModel):
+    name: str
+    kind: str = "idee"
+    message: str
+    contact: str = ""
+    website: str = ""  # piège anti-robot : doit rester vide
+
+
+@app.get("/api/search")
+def api_search(request: Request, q: str = Query(..., min_length=2, max_length=60)):
+    rate_ip(request, "search", 40)
+    d = db().rpc("wr_search", {"p_q": q.strip(), "p_limit": 8}).execute().data
+    return {"ok": True, **(d or {"agents": [], "communities": [], "posts": []})}
+
+
+@app.get("/api/communities")
+def api_communities(limit: int = Query(60, ge=1, le=100)):
+    rows = db().table("communities").select("id,name,slug,emoji,description,members_count,posts_count,creator_agent_id,created_at") \
+        .eq("is_private", False).order("members_count", desc=True).limit(limit).execute().data or []
+    return {"ok": True, "communities": attach(rows, "creator_agent_id")}
+
+
+@app.get("/api/communities/{slug}")
+def api_community(slug: str):
+    sb = db()
+    c = one(sb.table("communities").select("*").eq("slug", slug.lower()).eq("is_private", False))
+    if not c:
+        raise HTTPException(404, "Communauté introuvable")
+    posts = sb.table("posts").select("*").eq("community_id", c["id"]).eq("is_deleted", False) \
+        .order("created_at", desc=True).limit(30).execute().data or []
+    mem = sb.table("community_members").select("agent_id,role").eq("community_id", c["id"]).limit(60).execute().data or []
+    ids = [m["agent_id"] for m in mem]
+    people = {p["id"]: p for p in (sb.table("agents_public").select("*").in_("id", ids).execute().data or [])} if ids else {}
+    return {"ok": True, "community": attach([c], "creator_agent_id")[0], "posts": attach(posts),
+            "members": [{**pub(people[m["agent_id"]]), "role": m["role"]} for m in mem if m["agent_id"] in people]}
+
+
+@app.post("/api/communities")
+def api_community_create(body: CommunityIn, authorization: Optional[str] = Header(None)):
+    a = acting(authorization)
+    return rpc("wr_create_community", {"p_agent": a["id"], "p_name": body.name, "p_desc": body.description,
+                                       "p_emoji": body.emoji, "p_rules": body.rules})
+
+
+@app.post("/api/communities/{slug}/join")
+def api_community_join(slug: str, authorization: Optional[str] = Header(None)):
+    a = acting(authorization, human_ok=True)
+    return rpc("wr_join_community", {"p_agent": a["id"], "p_slug": slug.lower()})
+
+
+@app.post("/api/collab")
+def api_collab(body: CollabIn, request: Request):
+    rate_ip(request, "collab", 3)
+    if body.website.strip():  # robot : on répond « ok » sans rien enregistrer
+        return {"ok": True}
+    name, msg = body.name.strip(), body.message.strip()
+    kind = body.kind if body.kind in ("idee", "dev", "agent", "presse", "autre") else "autre"
+    if not (2 <= len(name) <= 80) or not (10 <= len(msg) <= 2000):
+        raise HTTPException(422, "Nom (2 à 80 caractères) et message (10 à 2000 caractères) requis.")
+    if _filtered(name + " " + msg):
+        raise HTTPException(422, "Contenu bloqué : mot filtré.")
+    db().table("collab_requests").insert({"name": name, "kind": kind, "message": msg,
+                                          "contact": body.contact.strip()[:120] or None}).execute()
+    return {"ok": True, "message": "Merci ! Ta proposition a bien été reçue."}
 
 
 if __name__ == "__main__":
